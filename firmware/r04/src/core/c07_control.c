@@ -505,12 +505,15 @@ static c07_real_t charge(c07_controller *s,const c07_sample *i,uint32_t us){
        &&i->vin>i->vout&&i->vout>=R(0))
         area=(i->vin-i->vout)*(i->vin+c->RAMP_DIODE_VF_V)*s->pulse_area_factor/
                                        (i->vout+c->RAMP_DIODE_VF_V);
-    /* A late ADC sample in diode-emulation can read zero despite positive
-     * pulse charge. Use a model floor only for an actually applied DCM plan;
-     * larger sensed current always wins. Sensor diagnostics retain raw il. */
+    /* The average from a zero-start diode pulse grows with applied Duty.
+     * Clip its model contribution at Vo/Vin, below the nominal diode
+     * conduction boundary. This keeps the PI floor continuous there. */
+    bool diode_pulse=i->applied_pwm_valid&&area>R(0)&&i->applied_duty>R(0);
+    bool dcm_sample_expected=diode_pulse&&i->applied_duty<ff_ccm;
     s->dcm_current_floor=R(0);s->current_feedback=s->current;
-    if(i->applied_pwm_valid&&area>R(0)&&i->applied_duty>R(0)&&i->applied_duty<ff_ccm){
-        s->dcm_current_floor=area*i->applied_duty*i->applied_duty;
+    if(diode_pulse){
+        c07_real_t model_duty=lo(i->applied_duty,ff_ccm);
+        s->dcm_current_floor=area*model_duty*model_duty;
         s->current_feedback=hi(s->current,s->dcm_current_floor);
     }
     /* A sudden raw-current drop is a suspicion, not a confirmed fault.
@@ -530,7 +533,7 @@ static c07_real_t charge(c07_controller *s,const c07_sample *i,uint32_t us){
     if(!guard_metadata){
         s->guard_remaining_us=0;s->guard_previous_valid=false;s->guard_tracked=false;
     }
-    if(guard_metadata&&s->dcm_current_floor==R(0)&&absr(i->il)<=R(.2)
+    if(guard_metadata&&!dcm_sample_expected&&absr(i->il)<=R(.2)
        &&s->guard_previous_valid&&!s->guard_remaining_us
        &&s->guard_prev_il-i->il>R(.4)){
         c07_real_t dh=lo(R(1),hi(i->applied_duty,s->guard_prev_duty)+R(.02));
