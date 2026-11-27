@@ -102,6 +102,7 @@ typedef struct {
     c07_real_t local_conductance;
     bool gradient_valid;
     bool fast_probe;
+    bool retry_alternate_probe;
     c07_real_t probe_excitation_v;
     uint32_t probe_observation_us;
 } c07_mppt;

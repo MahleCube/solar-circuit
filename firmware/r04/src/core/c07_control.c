@@ -131,6 +131,7 @@ static void inccond_bracket(const c07_config *c,c07_mppt *m,c07_real_t minimum,
         c07_real_t other=clamp(old-R(side)*width,minimum,m->maximum);
         if(absr(b-old)<absr(other-old)){b=other;side=-side;}
         m->probe_excitation_v=absr(b-old);
+        m->retry_alternate_probe=false;
         m->probe_direction=-side;m->target=b;m->probe_active=1;m->reprobes++;
     } else if(m->probe_active==1){
         m->middle_voltage=v;m->middle_current=i;m->middle_sample_us=sample_us;
@@ -203,6 +204,7 @@ void c07_mppt_invalidate(c07_controller *s,bool clear_anchor){
         if(s->mppt.probe_active)s->mppt.target=s->mppt.probe_center_v;
         s->mppt.have_previous_power=false;s->mppt.probe_active=0;
         s->mppt.unresolved_us=0;s->mppt.probe_center_v=R(0);s->mppt.probe_direction=-1;
+        s->mppt.retry_alternate_probe=false;
         s->mppt.gradient_valid=false;
     }
 }
@@ -242,12 +244,21 @@ bool c07_mppt_background(c07_controller *s){
     c07_mppt_compute(&s->cfg,&job,&result);c07_mppt_publish(s,&result);return true;
 }
 static void mppt_update_selection(c07_controller *s,c07_real_t voltage,c07_real_t current,
-                                  c07_real_t minimum,uint32_t dt_us,bool limited,bool settled){
+                                  c07_real_t minimum,uint32_t dt_us,bool limited,bool charge_current_cap){
     c07_mppt *m=&s->mppt;const c07_config *c=&s->cfg;c07_mppt_mailbox *a=&s->async;
     if(minimum>m->maximum)limited=true;
     c07_real_t bounded=clamp(m->target,minimum,hi(minimum,m->maximum));
     if(bounded!=m->target){c07_mppt_invalidate(s,true);m->target=bounded;m->elapsed_us=0;}
-    if(limited){c07_mppt_invalidate(s,true);m->elapsed_us=0;s->mppt_raw_valid=false;return;}
+    if(limited){
+        /* A charge-current cap during B invalidates the whole comparison.
+         * Remember only the next side, including across consecutive capped frames. */
+        bool retry=charge_current_cap && minimum<=m->maximum
+            && (m->probe_active==1 || m->retry_alternate_probe);
+        int next_side=m->probe_direction;
+        c07_mppt_invalidate(s,true);
+        if(retry){m->probe_direction=next_side;m->retry_alternate_probe=true;}
+        m->elapsed_us=0;s->mppt_raw_valid=false;return;
+    }
     /* Reject a discontinuity inconsistent with the most recent local I-V
      * slope. A smooth irradiance drift is handled by A-B-A interpolation;
      * an abrupt step must not be interpreted as that linear drift. This
@@ -278,7 +289,6 @@ static void mppt_update_selection(c07_controller *s,c07_real_t voltage,c07_real_
      * Normal probes include post-command blanking; abrupt-change recovery
      * uses faster continuous windows of actual V/I, without blanking.
      * Actual limit/epoch changes still invalidate outstanding work. */
-    (void)settled;
     /* Result is consumed only at fast-end, after this frame's PI and limits.
      * Main cannot run while this IRQ checks/copies the committed result. */
     uint32_t ready=atomic_load_explicit(&a->result_seq,memory_order_acquire);
@@ -619,6 +629,7 @@ static c07_real_t charge(c07_controller *s,const c07_sample *i,uint32_t us){
         else if(reduced)pi_track(&s->cv_pi,s->current_target,ecv,R(0));
     }
     c07_real_t ei=s->current_target-s->current_feedback;
+    bool charge_current_cap=false;
     if(!first_frame||s->current_target!=initial_target)
         ff=current_feedforward(ff_ccm,area,s->current_target);
     if(s->current_target<=c->ZERO_CURRENT_TARGET_A){
@@ -657,6 +668,9 @@ static c07_real_t charge(c07_controller *s,const c07_sample *i,uint32_t us){
             s->limited=true;s->limit_reason=C07_LIMIT_MAX_DUTY;
             pi_track(&s->pv_pi,lo(s->current_target,hi(R(0),s->current_feedback)),ev,pv_d);
         }
+        /* Only the ordinary charging ceiling can have set CURRENT on this path.
+         * Residual-current holds and feedback guards must discard probe history. */
+        charge_current_cap=s->limit_reason==C07_LIMIT_CURRENT && !guard_capped;
     }
     if(guard_capped){s->limited=true;s->limit_reason=C07_LIMIT_CURRENT;}
     bool pair_ok=i->pv_pair_span_us>=0 && (uint32_t)i->pv_pair_span_us<=c->MPPT_MAX_PAIR_SPAN_US;
@@ -692,7 +706,7 @@ static c07_real_t charge(c07_controller *s,const c07_sample *i,uint32_t us){
     /* A DCM point-current mismatch is not a voltage-window quality test. */
     bool settled=absr(ev)<=c->MPPT_SETTLE_V;
     if(c->MPPT_METHOD==0)mppt_update_legacy(s,s->pv_voltage,s->power,minimum,us,s->limited||!pair_ok,settled);
-    else mppt_update_selection(s,i->vpv,i->ipv,minimum,us,s->limited||!pair_ok,settled);
+    else mppt_update_selection(s,i->vpv,i->ipv,minimum,us,s->limited||!pair_ok,charge_current_cap&&pair_ok);
     return s->duty;
 }
 int c07_step(c07_controller *s,const c07_sample *i,uint32_t us,bool charging,c07_real_t *out){
